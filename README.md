@@ -1,149 +1,91 @@
-# Canvas Assignment Assistant MCP Server
+# Canvas MCP: course materials for Claude
 
-## Overview
+Ask Claude about your Canvas courses and it pulls the lecture slides, seminar slides, readings and assignments itself, then summarizes them.
 
-This Model Context Protocol (MCP) server lets you interact with Canvas/Instructure courses and assignments, without leaving your LLM (e.g. Claude Desktop).
+![Claude pulling a week's lecture and seminar slides from Canvas and summarizing them](images/week-summary.png)
 
-It allows you to retrieve, search, and summarize course and assignment information programmatically, for example to check due dates for upcoming assignments:
+*"now pull week 3 material of DT and give summary": Claude reads the week's page and PDFs from Canvas, then writes the summary.*
 
-![Due Dates](images/due-dates.png)
+This is a fork of [mbcrosiersamuel/canvas-mcp](https://github.com/mbcrosiersamuel/canvas-mcp), which handles courses and assignments. This fork adds course materials: modules, pages, files, and reading PDFs.
 
+## What you can ask
 
-## Features
+- "What's in week 5 of my strategy course?"
+- "Pull week 3 material and give me a summary"
+- "Read this week's case and list the discussion questions"
+- "Which assignments are due this week?"
+- "Download all lecture slides for this course"
 
-### Tools
+## Tools
 
-1. **List Courses**
-   - Retrieve a list of courses
-   - Filter by course state (active, completed, or all)
+| Tool | What it does |
+|---|---|
+| `list_courses` / `canvas_list_active_courses` | Your courses (active, completed, or all) |
+| `search_assignments` / `get_assignment` | Find assignments by text or due date, and read their details |
+| `list_modules` | A course's modules (usually one per week) with every item: pages, files, assignments, links and plain-text headers |
+| `list_pages` / `get_page` | Read a course page as text, plus the files it links to |
+| `list_files` | The Files tab **plus** every file in modules or linked on pages. Works when a course hides its Files tab, which is where slides often end up |
+| `read_file` | Returns a PDF's text page by page (optional range like `"5-12"`), or a plain-text file. Also saves a copy |
+| `download_file` | Saves a file to `~/Downloads/Canvas/<course name>/` |
 
-2. **Search Assignments**
-   - Search across courses for assignments
-   - Filter by:
-     - Search query
-     - Due date range
-     - Specific course
-     - Include/exclude completed courses
+`read_file` returns text only, so images and diagrams on slides are not included. Scanned PDFs without a text layer can't be read.
 
-3. **Get Assignment Details**
-   - Fetch detailed information about a specific assignment
-   - Multiple output formats (full HTML, plain text, markdown)
+## Install (Claude Desktop)
 
-4. **Course materials**
-   - `list_modules`: a course's modules with every item in order (pages, files, assignments, links, plain-text headers)
-   - `list_pages` / `get_page`: read course pages as text, including the files they link to
-   - `list_files`: the Files tab plus every file in modules or linked on pages, so it also works when a course hides its Files tab
-   - `download_file`: saves a file to `~/Downloads/Canvas/<course name>/` (override with `CANVAS_DOWNLOAD_DIR`)
-   - `read_file`: returns a file's text, PDFs page by page (optional page range like `"5-12"`) and plain-text files; also saves it. Text only: images and diagrams are not included
+The server runs on your computer, so it works in the Claude Desktop app, not in claude.ai in the browser. You need Node.js 22.13 or newer.
 
-### Resources
-
-- **Assignment Content**: Retrieve full assignment details using a standardized URI format
-
-## Prerequisites
-
-- An MCP-compatible client (Claude Desktop, Cursor, etc.)
-- Canvas LMS account
-- Canvas API Token
-- Canvas Domain
-
-## Configuration
-
-When you install the MCP bundle, you'll be prompted to configure:
-
-- **Canvas API Token**: Your Canvas API access token (see instructions below)
-- **Canvas Domain**: Your Canvas institution's domain (e.g., `canvas.youruniversity.edu`)
-
-These values are stored securely by your MCP client and are not exposed in your configuration files.
-
-### Security Note
-
-Keep your Canvas API token confidential. The bundle marks the token as sensitive, so it will be stored securely by your MCP client.
-
-## Installation
-
-This MCP server is distributed as an MCP bundle (`.mcpb` file) for easy installation.
-
-### Option 1: Install from Bundle File (Recommended)
-
-1. **Download the bundle**
-
-   Download the `canvas-mcp.mcpb` file from the [releases page](https://github.com/mbcrosiersamuel/canvas-mcp/releases) or build it yourself (see Option 2).
-
-2. **Install in your MCP client**
-
-   For **Claude Desktop**:
-   - Open Claude Desktop settings
-   - Navigate to the MCP servers section
-   - Click "Add Server" or "Install from Bundle"
-   - Select the `canvas-mcp.mcpb` file
-   - When prompted, enter your Canvas API token and domain
-
-   For **Cursor**:
-   - Open Cursor settings
-   - Navigate to MCP configuration
-   - Install the bundle file
-   - Configure your Canvas API token and domain when prompted
-
-3. **Configure your credentials**
-
-   When you first install the bundle, you'll be prompted to enter:
-   - **Canvas API Token**: Your Canvas API access token (see instructions below)
-   - **Canvas Domain**: Your Canvas institution's domain (e.g., `canvas.youruniversity.edu`)
-
-### Option 2: Build from Source
-
-If you want to build the bundle yourself:
-
-1. **Clone the repository and install dependencies**
+1. **Build it**
 
    ```bash
-   git clone https://github.com/mbcrosiersamuel/canvas-mcp.git
+   git clone https://github.com/jncslk/canvas-mcp.git
    cd canvas-mcp
-   npm install
+   npm ci --ignore-scripts
+   npm run build
    ```
 
-2. **Build the bundle**
+2. **Get a Canvas API token**: Canvas → Account → Settings → **Approved Integrations** → **+ New Access Token**. Copy it right away, because Canvas shows it only once. If the button is missing, your school has turned off student tokens.
 
-   ```bash
-   npm run package
+3. **Add it to Claude Desktop.** Open `~/Library/Application Support/Claude/claude_desktop_config.json` (on Windows, `%APPDATA%\Claude\claude_desktop_config.json`) and add:
+
+   ```json
+   {
+     "mcpServers": {
+       "canvas": {
+         "command": "/full/path/to/node",
+         "args": ["/full/path/to/canvas-mcp/server/index.js"],
+         "env": {
+           "CANVAS_DOMAIN": "canvas.yourschool.edu",
+           "CANVAS_API_TOKEN": "your-token"
+         }
+       }
+     }
+   }
    ```
 
-   This will create a `canvas-mcp.mcpb` file that you can then install using Option 1.
+   - `command`: the output of `which node`. Desktop doesn't see your shell's PATH.
+   - `CANVAS_DOMAIN`: the domain only, without `https://`.
+   - Optional: `"CANVAS_DOWNLOAD_DIR"` changes where files are saved.
 
-### How to Get Your Canvas API Token
+4. **Restart Claude Desktop** with ⌘Q, then reopen it, and ask "list my active courses".
 
-1. Log into Canvas
-2. Go to Account > Settings
-3. Scroll to the "Approved Integrations" section
-4. Click "New Access Token"
-5. Copy the generated token
+The token is stored in plain text in that config file, which only your user account can read. You can delete the token in Canvas at any time.
 
-For more details, see [these instructions from Canvas](https://community.canvaslms.com/t5/Canvas-Basics-Guide/How-do-I-manage-API-access-tokens-in-my-user-account/ta-p/615312).
+## Security
 
-
-## MCP Tools
-- `list_courses`: Shows all active courses by default. Use flags to show completed or all courses
-- `search_assignments`: Searches assignment titles and descriptions
-- `get_assignment`: Retrieves full assignment details
+- The token is only sent to your `CANVAS_DOMAIN`. File downloads follow Canvas's redirect to its storage host without the token.
+- Course and file IDs must be numbers, so they can't be used to rewrite API paths.
+- Downloads are written only inside the download folder, and file names are sanitized.
+- The server is read-only: it never submits, posts or changes anything in Canvas.
+- Course pages and files go to Claude as text. Anyone who can edit a course could put instructions in a page, so treat summaries as you would any other content you didn't write.
 
 ## Troubleshooting
 
-### Common Issues
+- **401 / token invalid**: make a new token in Canvas and update the config.
+- **Tools don't show up**: quit Desktop fully with ⌘Q, not just the window. Check that `command` and `args` are absolute paths.
+- **"Upload plugin" rejects the file**: that dialog is for Claude plugins. Use the config file above.
+- **A course shows no files**: try `list_modules`. Some courses keep everything in pages, and `list_files` scans those too.
 
-- **Token Invalid**: 
-  - Regenerate your Canvas API token
-  - Ensure token has appropriate permissions
+## Credits
 
-- **Domain Incorrect**:
-  - Double-check your Canvas institution domain
-  - Verify there are no typos
-
-## Disclaimer
-
-This is an unofficial Canvas MCP, and is not affiliated with Canvas or Instructure. I'm also not a professional software engineer, and this project was vibe-coded using Claude, so please use it at your own risk :)
-
-## Thanks!
-
-- Thanks to [Luke Harries](https://github.com/lharries) for inspiration and for part of the text of this Readme.
-- Thanks to the Anthropic team for [great instructions on how to use LLMs to create MCPs](https://modelcontextprotocol.io/tutorials/building-mcp-with-llms)!
+- Original server by [mbcrosiersamuel](https://github.com/mbcrosiersamuel/canvas-mcp) (MIT).
+- Unofficial, not affiliated with Canvas or Instructure. Use at your own risk.

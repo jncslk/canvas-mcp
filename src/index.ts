@@ -898,7 +898,7 @@ async function getPage(courseId: string | number, pageUrl: string): Promise<Canv
   return canvasApiRequest<CanvasPage>(endpoint);
 }
 
-// Files linked from a page body, e.g. https://canvas.uva.nl/courses/1/files/123?wrap=1
+// Files linked from a page body, e.g. https://canvas.example.edu/courses/1/files/123?wrap=1
 function extractFileLinks(html: string | null | undefined): { id: number; name: string }[] {
   if (!html) return [];
   const dom = new JSDOM(html);
