@@ -29,6 +29,12 @@ It allows you to retrieve, search, and summarize course and assignment informati
    - Fetch detailed information about a specific assignment
    - Multiple output formats (full HTML, plain text, markdown)
 
+4. **Course materials**
+   - `list_modules`: a course's modules with every item in order (pages, files, assignments, links, plain-text headers)
+   - `list_pages` / `get_page`: read course pages as text, including the files they link to
+   - `list_files`: the Files tab plus every file in modules or linked on pages, so it also works when a course hides its Files tab
+   - `download_file`: saves a file to `~/Downloads/Canvas/<course name>/` (override with `CANVAS_DOWNLOAD_DIR`)
+
 ### Resources
 
 - **Assignment Content**: Retrieve full assignment details using a standardized URI format

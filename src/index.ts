@@ -3,6 +3,10 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import fetch from "node-fetch";
 import { JSDOM } from "jsdom";
+import { createWriteStream, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
 
 // Create the MCP server
 const server = new McpServer({
@@ -736,6 +740,485 @@ server.tool(
           text: `Failed to fetch assignment details: ${(error as Error).message}` 
         }],
         isError: true
+      };
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Course materials: modules, pages and files
+// ---------------------------------------------------------------------------
+
+// Where download_file saves files. One subfolder per course.
+const downloadDir = path.resolve(process.env.CANVAS_DOWNLOAD_DIR || path.join(homedir(), "Downloads", "Canvas"));
+
+interface CanvasModuleItem {
+  id: number;
+  title: string;
+  type: string; // Page, File, SubHeader, ExternalUrl, ExternalTool, Assignment, Quiz, Discussion
+  indent?: number;
+  page_url?: string;
+  content_id?: number;
+  external_url?: string;
+  html_url?: string;
+}
+
+interface CanvasModule {
+  id: number;
+  name: string;
+  items_count: number;
+  items?: CanvasModuleItem[];
+  state?: string;
+}
+
+interface CanvasPage {
+  url: string;
+  title: string;
+  body?: string | null;
+  updated_at?: string;
+  locked_for_user?: boolean;
+  lock_explanation?: string;
+}
+
+interface CanvasFile {
+  id: number;
+  display_name: string;
+  filename: string;
+  "content-type": string;
+  size: number;
+  url: string;
+  updated_at: string;
+  locked_for_user?: boolean;
+  lock_explanation?: string;
+}
+
+class CanvasApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+// IDs go straight into API paths, so only accept plain numbers.
+const idParam = z.string().regex(/^\d+$/, "Must be a numeric Canvas ID").or(z.number().int().positive());
+
+// Only ever send the token to the configured Canvas host.
+function authHeadersFor(url: string): Record<string, string> {
+  return new URL(url).host === canvasDomain ? { Authorization: `Bearer ${canvasApiToken}` } : {};
+}
+
+function nextPageUrl(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  for (const part of linkHeader.split(",")) {
+    const match = part.match(/<([^>]+)>;\s*rel="next"/);
+    if (match) {
+      const next = new URL(match[1]);
+      return next.host === canvasDomain ? next.toString() : null;
+    }
+  }
+  return null;
+}
+
+// GET a list endpoint and follow Canvas pagination (Link: rel="next").
+async function canvasApiRequestAll<T>(apiPath: string, maxPages = 20): Promise<T[]> {
+  if (!canvasApiToken) {
+    throw new Error("Canvas API token not set. Please check CANVAS_API_TOKEN environment variable.");
+  }
+  const results: T[] = [];
+  let url: string | null = `${getBaseUrl()}${apiPath}`;
+  for (let page = 0; url && page < maxPages; page++) {
+    const response = await fetch(url, { headers: authHeadersFor(url) });
+    if (!response.ok) {
+      const error = await response.text();
+      throw new CanvasApiError(response.status, `Canvas API error: ${response.status} - ${error}`);
+    }
+    results.push(...((await response.json()) as T[]));
+    url = nextPageUrl(response.headers.get("link"));
+  }
+  return results;
+}
+
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      out[index] = await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// Modules with many items may come back without them; fetch those separately.
+async function getModulesWithItems(courseId: string | number): Promise<CanvasModule[]> {
+  const modules = await canvasApiRequestAll<CanvasModule>(`/courses/${courseId}/modules?include[]=items&per_page=100`);
+  for (const module of modules) {
+    if (!module.items || module.items.length < module.items_count) {
+      module.items = await canvasApiRequestAll<CanvasModuleItem>(`/courses/${courseId}/modules/${module.id}/items?per_page=100`);
+    }
+  }
+  return modules;
+}
+
+function formatModuleItem(item: CanvasModuleItem): string {
+  const pad = "  ".repeat(item.indent ?? 0);
+  switch (item.type) {
+    case "SubHeader":
+      return `${pad}- [text] ${item.title}`;
+    case "Page":
+      return `${pad}- [page] ${item.title} → page_url: ${item.page_url}`;
+    case "File":
+      return `${pad}- [file] ${item.title} → file id: ${item.content_id}`;
+    case "Assignment":
+      return `${pad}- [assignment] ${item.title} → assignment id: ${item.content_id}`;
+    case "Quiz":
+      return `${pad}- [quiz] ${item.title} → quiz id: ${item.content_id}`;
+    case "Discussion":
+      return `${pad}- [discussion] ${item.title} → discussion id: ${item.content_id}`;
+    case "ExternalUrl":
+      return `${pad}- [link] ${item.title} → ${item.external_url}`;
+    case "ExternalTool":
+      return `${pad}- [external tool] ${item.title} → ${item.html_url ?? ""}`;
+    default:
+      return `${pad}- [${item.type.toLowerCase()}] ${item.title}`;
+  }
+}
+
+async function getPage(courseId: string | number, pageUrl: string): Promise<CanvasPage> {
+  const endpoint = pageUrl === "front_page"
+    ? `/courses/${courseId}/front_page`
+    : `/courses/${courseId}/pages/${encodeURIComponent(pageUrl)}`;
+  return canvasApiRequest<CanvasPage>(endpoint);
+}
+
+// Files linked from a page body, e.g. https://canvas.uva.nl/courses/1/files/123?wrap=1
+function extractFileLinks(html: string | null | undefined): { id: number; name: string }[] {
+  if (!html) return [];
+  const dom = new JSDOM(html);
+  const found = new Map<number, string>();
+  for (const link of Array.from(dom.window.document.querySelectorAll("a[href]"))) {
+    const href = link.getAttribute("href") || "";
+    let parsed: URL;
+    try {
+      parsed = new URL(href, `https://${canvasDomain}`);
+    } catch {
+      continue;
+    }
+    if (parsed.host !== canvasDomain) continue;
+    const match = parsed.pathname.match(/\/files\/(\d+)/);
+    if (!match) continue;
+    const id = Number(match[1]);
+    if (!found.has(id)) {
+      found.set(id, link.getAttribute("title") || link.textContent?.trim() || `file ${id}`);
+    }
+  }
+  return Array.from(found, ([id, name]) => ({ id, name }));
+}
+
+function safeFileName(name: string, fallback: string): string {
+  const cleaned = name
+    .replace(/[\/\\:\x00-\x1f\x7f]/g, "_")
+    .replace(/^\.+/, "")
+    .trim()
+    .slice(0, 200);
+  return cleaned || fallback;
+}
+
+// Download a URL to disk. The token is only sent to the Canvas host, never to the
+// storage host Canvas redirects to.
+async function downloadTo(url: string, target: string): Promise<void> {
+  let current = url;
+  for (let hop = 0; hop < 6; hop++) {
+    const response = await fetch(current, { headers: authHeadersFor(current), redirect: "manual" });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error(`Redirect without a location (HTTP ${response.status})`);
+      current = new URL(location, current).toString();
+      continue;
+    }
+    if (!response.ok || !response.body) {
+      throw new Error(`Download failed: HTTP ${response.status}`);
+    }
+    const partial = `${target}.part`;
+    try {
+      await pipeline(response.body, createWriteStream(partial));
+      renameSync(partial, target);
+    } catch (error) {
+      if (existsSync(partial)) unlinkSync(partial);
+      throw error;
+    }
+    return;
+  }
+  throw new Error("Too many redirects");
+}
+
+// List modules tool
+server.tool(
+  "list_modules",
+  "Lists a course's modules (usually one per week) with every item in order: pages, files, assignments, links and plain-text headers. Materials are often named here. Use page_url with get_page and file id with download_file.",
+  {
+    courseId: idParam.describe("Course ID"),
+  },
+  async ({ courseId }) => {
+    try {
+      const modules = await getModulesWithItems(courseId);
+      if (modules.length === 0) {
+        return {
+          content: [{
+            type: "text",
+            text: "This course has no modules visible to you. Try list_pages or list_files instead.",
+          }],
+        };
+      }
+
+      const sections = modules.map((module) => {
+        const locked = module.state === "locked" ? " (locked)" : "";
+        const items = (module.items ?? []).map(formatModuleItem);
+        return [`## ${module.name}${locked}`, ...(items.length ? items : ["- (no items)"])].join("\n");
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: `Modules in course ${courseId}:\n\n${sections.join("\n\n")}`,
+        }],
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Failed to fetch modules: ${(error as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// List pages tool
+server.tool(
+  "list_pages",
+  "Lists the wiki pages in a course. Some courses turn this list off; their pages are still reachable through list_modules.",
+  {
+    courseId: idParam.describe("Course ID"),
+  },
+  async ({ courseId }) => {
+    try {
+      const pages = await canvasApiRequestAll<CanvasPage>(`/courses/${courseId}/pages?per_page=100&sort=title`);
+      if (pages.length === 0) {
+        return { content: [{ type: "text", text: "No pages found in this course." }] };
+      }
+      const list = pages.map((page) => `- ${page.title} → page_url: ${page.url}`).join("\n");
+      return {
+        content: [{ type: "text", text: `Pages in course ${courseId}:\n\n${list}` }],
+      };
+    } catch (error) {
+      if (error instanceof CanvasApiError && (error.status === 403 || error.status === 404)) {
+        return {
+          content: [{
+            type: "text",
+            text: "The Pages list is turned off for students in this course. Use list_modules to find its pages.",
+          }],
+        };
+      }
+      return {
+        content: [{ type: "text", text: `Failed to fetch pages: ${(error as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// Get page tool
+server.tool(
+  "get_page",
+  "Reads a course page as text, and lists the files linked on it (lecture slides, readings, cases) with their file ids for download_file.",
+  {
+    courseId: idParam.describe("Course ID"),
+    pageUrl: z.string().min(1).describe("The page_url from list_modules or list_pages, or 'front_page' for the course home page"),
+  },
+  async ({ courseId, pageUrl }) => {
+    try {
+      let page: CanvasPage;
+      try {
+        page = await getPage(courseId, pageUrl);
+      } catch (error) {
+        if (pageUrl === "front_page" && (error as Error).message.includes("404")) {
+          return { content: [{ type: "text", text: "This course has no home page set. Use list_modules or list_pages instead." }] };
+        }
+        throw error;
+      }
+      const parts = [`# ${page.title}`, ""];
+
+      if (page.locked_for_user) {
+        parts.push(page.lock_explanation || "This page is currently locked.");
+        return { content: [{ type: "text", text: parts.join("\n") }] };
+      }
+
+      parts.push(page.body ? convertHtmlToMarkdown(page.body) : "(This page is empty.)");
+
+      const files = extractFileLinks(page.body);
+      if (files.length > 0) {
+        parts.push("", "## Files linked on this page", "");
+        files.forEach((file) => parts.push(`- ${file.name} → file id: ${file.id}`));
+      }
+
+      return { content: [{ type: "text", text: parts.join("\n") }] };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Failed to fetch page: ${(error as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// List files tool
+server.tool(
+  "list_files",
+  "Lists the files in a course (slides, readings, cases): the Files tab plus every file in modules or linked on pages. Works when the course hides its Files tab.",
+  {
+    courseId: idParam.describe("Course ID"),
+  },
+  async ({ courseId }) => {
+    try {
+      // 1. The Files tab, when students can see it.
+      let tabFiles: CanvasFile[] | null = null;
+      try {
+        tabFiles = await canvasApiRequestAll<CanvasFile>(`/courses/${courseId}/files?per_page=100&sort=name`);
+      } catch (error) {
+        if (!(error instanceof CanvasApiError && (error.status === 403 || error.status === 404))) throw error;
+      }
+
+      // 2. Files in modules and linked on pages. Slides are often only here.
+      const found = new Map<number, { name: string; where: string }>();
+      const pagesToScan = new Map<string, string>(); // page_url -> where
+
+      const modules = await getModulesWithItems(courseId).catch(() => [] as CanvasModule[]);
+      for (const module of modules) {
+        for (const item of module.items ?? []) {
+          if (item.type === "File" && item.content_id && !found.has(item.content_id)) {
+            found.set(item.content_id, { name: item.title, where: module.name });
+          }
+          if (item.type === "Page" && item.page_url && !pagesToScan.has(item.page_url)) {
+            pagesToScan.set(item.page_url, `${module.name} › ${item.title}`);
+          }
+        }
+      }
+
+      const pages = await canvasApiRequestAll<CanvasPage>(`/courses/${courseId}/pages?per_page=100`).catch(() => [] as CanvasPage[]);
+      for (const page of pages) {
+        if (!pagesToScan.has(page.url)) pagesToScan.set(page.url, page.title);
+      }
+
+      await mapLimit(Array.from(pagesToScan), 5, async ([pageUrl, where]) => {
+        try {
+          const page = await getPage(courseId, pageUrl);
+          for (const file of extractFileLinks(page.body)) {
+            if (!found.has(file.id)) found.set(file.id, { name: file.name, where });
+          }
+        } catch {
+          // Locked or deleted page: skip it.
+        }
+      });
+
+      const sections: string[] = [];
+      if (tabFiles === null) {
+        sections.push("This course hides its Files tab from students, so this list comes from its modules and pages.");
+      } else if (tabFiles.length > 0) {
+        const where = new Map(Array.from(found, ([id, file]) => [id, file.where]));
+        const list = tabFiles.map((file) => {
+          const location = where.has(file.id) ? ` (in: ${where.get(file.id)})` : "";
+          return `- ${file.display_name} (${formatSize(file.size)}, updated ${formatDate(file.updated_at, "date-only")})${location} → file id: ${file.id}`;
+        });
+        sections.push(`## Files tab (${tabFiles.length})\n\n${list.join("\n")}`);
+      }
+
+      const tabIds = new Set((tabFiles ?? []).map((file) => file.id));
+      const extra = Array.from(found).filter(([id]) => !tabIds.has(id));
+      if (extra.length > 0) {
+        const heading = tabFiles === null
+          ? `## Files in modules and pages (${extra.length})`
+          : `## Also linked in modules and pages, not in the Files tab (${extra.length})`;
+        const list = extra.map(([id, file]) => `- ${file.name} (in: ${file.where}) → file id: ${id}`);
+        sections.push(`${heading}\n\n${list.join("\n")}`);
+      }
+
+      if (tabIds.size === 0 && extra.length === 0) {
+        return { content: [{ type: "text", text: "No files found in this course's Files tab, modules or pages." }] };
+      }
+
+      return {
+        content: [{ type: "text", text: `Files in course ${courseId}:\n\n${sections.join("\n\n")}` }],
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Failed to fetch files: ${(error as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// Download file tool
+server.tool(
+  "download_file",
+  `Downloads a course file to the user's computer (${downloadDir}/<course name>/) and returns where it was saved. It does not return the file's contents.`,
+  {
+    fileId: idParam.describe("File ID from list_modules, get_page or list_files"),
+    courseId: idParam.optional().describe("Course ID, used to name the folder the file is saved in"),
+  },
+  async ({ fileId, courseId }) => {
+    try {
+      const file = await canvasApiRequest<CanvasFile>(`/files/${fileId}`);
+      if (file.locked_for_user || !file.url) {
+        return {
+          content: [{ type: "text", text: `Can't download "${file.display_name}": ${file.lock_explanation || "the file is locked."}` }],
+          isError: true,
+        };
+      }
+
+      let folderName = "Other";
+      if (courseId) {
+        const course = await canvasApiRequest<CanvasCourse>(`/courses/${courseId}`).catch(() => null);
+        folderName = safeFileName(course?.name ?? `course-${courseId}`, `course-${courseId}`);
+      }
+      const folder = path.join(downloadDir, folderName);
+      mkdirSync(folder, { recursive: true });
+
+      const baseName = safeFileName(file.display_name || file.filename, `file-${file.id}`);
+      let target = path.join(folder, baseName);
+      if (!path.resolve(target).startsWith(downloadDir + path.sep)) {
+        throw new Error("Refusing to write outside the download folder");
+      }
+
+      if (existsSync(target) && statSync(target).size === file.size) {
+        return {
+          content: [{ type: "text", text: `Already downloaded: "${file.display_name}" is at ${target}` }],
+        };
+      }
+      const ext = path.extname(baseName);
+      const stem = baseName.slice(0, baseName.length - ext.length);
+      for (let n = 2; existsSync(target); n++) {
+        target = path.join(folder, `${stem} (${n})${ext}`);
+      }
+
+      await downloadTo(file.url, target);
+
+      return {
+        content: [{
+          type: "text",
+          text: `Saved "${file.display_name}" (${formatSize(file.size)}) to ${target}`,
+        }],
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Failed to download file: ${(error as Error).message}` }],
+        isError: true,
       };
     }
   }

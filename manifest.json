@@ -30,6 +30,28 @@
     },
     {
       "name": "get_assignment"
+    },
+    {
+      "name": "canvas_list_active_courses"
+    },
+    {
+      "name": "list_modules",
+      "description": "A course's modules with every page, file, link and text header"
+    },
+    {
+      "name": "list_pages"
+    },
+    {
+      "name": "get_page",
+      "description": "Read a course page and the files it links to"
+    },
+    {
+      "name": "list_files",
+      "description": "Files tab plus files found in modules and pages"
+    },
+    {
+      "name": "download_file",
+      "description": "Save a course file to ~/Downloads/Canvas/<course>"
     }
   ],
   "user_config": {
