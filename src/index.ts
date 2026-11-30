@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import fetch from "node-fetch";
 import { JSDOM } from "jsdom";
-import { createWriteStream, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -1164,60 +1164,166 @@ server.tool(
   }
 );
 
+// Save a Canvas file under downloadDir/<course name>/. Reuses an existing copy
+// with the same name and size; otherwise picks "name (2).ext", "name (3).ext", ...
+async function saveCanvasFile(
+  fileId: string | number,
+  courseId?: string | number
+): Promise<{ file: CanvasFile; target: string; alreadyDownloaded: boolean }> {
+  const file = await canvasApiRequest<CanvasFile>(`/files/${fileId}`);
+  if (file.locked_for_user || !file.url) {
+    throw new Error(`"${file.display_name}" is locked: ${file.lock_explanation || "no download available."}`);
+  }
+
+  let folderName = "Other";
+  if (courseId) {
+    const course = await canvasApiRequest<CanvasCourse>(`/courses/${courseId}`).catch(() => null);
+    folderName = safeFileName(course?.name ?? `course-${courseId}`, `course-${courseId}`);
+  }
+  const folder = path.join(downloadDir, folderName);
+  if (!path.resolve(folder).startsWith(downloadDir + path.sep)) {
+    throw new Error("Refusing to write outside the download folder");
+  }
+  mkdirSync(folder, { recursive: true });
+
+  const baseName = safeFileName(file.display_name || file.filename, `file-${file.id}`);
+  const ext = path.extname(baseName);
+  const stem = baseName.slice(0, baseName.length - ext.length);
+  for (let n = 1; ; n++) {
+    const target = path.join(folder, n === 1 ? baseName : `${stem} (${n})${ext}`);
+    if (!existsSync(target)) {
+      await downloadTo(file.url, target);
+      return { file, target, alreadyDownloaded: false };
+    }
+    if (statSync(target).size === file.size) {
+      return { file, target, alreadyDownloaded: true };
+    }
+  }
+}
+
 // Download file tool
 server.tool(
   "download_file",
-  `Downloads a course file to the user's computer (${downloadDir}/<course name>/) and returns where it was saved. It does not return the file's contents.`,
+  `Downloads a course file to the user's computer (${downloadDir}/<course name>/) and returns where it was saved. To read a file's contents, use read_file instead.`,
   {
     fileId: idParam.describe("File ID from list_modules, get_page or list_files"),
     courseId: idParam.optional().describe("Course ID, used to name the folder the file is saved in"),
   },
   async ({ fileId, courseId }) => {
     try {
-      const file = await canvasApiRequest<CanvasFile>(`/files/${fileId}`);
-      if (file.locked_for_user || !file.url) {
-        return {
-          content: [{ type: "text", text: `Can't download "${file.display_name}": ${file.lock_explanation || "the file is locked."}` }],
-          isError: true,
-        };
-      }
-
-      let folderName = "Other";
-      if (courseId) {
-        const course = await canvasApiRequest<CanvasCourse>(`/courses/${courseId}`).catch(() => null);
-        folderName = safeFileName(course?.name ?? `course-${courseId}`, `course-${courseId}`);
-      }
-      const folder = path.join(downloadDir, folderName);
-      mkdirSync(folder, { recursive: true });
-
-      const baseName = safeFileName(file.display_name || file.filename, `file-${file.id}`);
-      let target = path.join(folder, baseName);
-      if (!path.resolve(target).startsWith(downloadDir + path.sep)) {
-        throw new Error("Refusing to write outside the download folder");
-      }
-
-      if (existsSync(target) && statSync(target).size === file.size) {
-        return {
-          content: [{ type: "text", text: `Already downloaded: "${file.display_name}" is at ${target}` }],
-        };
-      }
-      const ext = path.extname(baseName);
-      const stem = baseName.slice(0, baseName.length - ext.length);
-      for (let n = 2; existsSync(target); n++) {
-        target = path.join(folder, `${stem} (${n})${ext}`);
-      }
-
-      await downloadTo(file.url, target);
-
+      const { file, target, alreadyDownloaded } = await saveCanvasFile(fileId, courseId);
       return {
         content: [{
           type: "text",
-          text: `Saved "${file.display_name}" (${formatSize(file.size)}) to ${target}`,
+          text: alreadyDownloaded
+            ? `Already downloaded: "${file.display_name}" is at ${target}`
+            : `Saved "${file.display_name}" (${formatSize(file.size)}) to ${target}`,
         }],
       };
     } catch (error) {
       return {
         content: [{ type: "text", text: `Failed to download file: ${(error as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// Read file tool
+const READ_LIMIT_CHARS = 100_000;
+const TEXT_EXTENSIONS = new Set([".txt", ".md", ".csv", ".tsv", ".json", ".ipynb", ".py", ".r", ".sql", ".html", ".xml"]);
+
+// "5" -> [5, 5], "5-12" -> [5, 12], "5-" -> [5, total]
+function parsePageRange(pages: string | undefined, total: number): [number, number] {
+  if (!pages) return [1, total];
+  const match = pages.trim().match(/^(\d+)(?:\s*-\s*(\d*))?$/);
+  if (!match) throw new Error(`Invalid page range "${pages}". Use e.g. "5" or "5-12".`);
+  const first = Math.max(1, Number(match[1]));
+  const last = match[2] === undefined ? first : match[2] === "" ? total : Number(match[2]);
+  if (first > total) throw new Error(`The file has only ${total} pages.`);
+  return [first, Math.min(Math.max(first, last), total)];
+}
+
+async function readPdfText(filePath: string, pages: string | undefined): Promise<string> {
+  // Loaded on first use so the server starts quickly.
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const data = new Uint8Array(readFileSync(filePath));
+  // enableXfa stays off (default) so PDF forms aren't rendered as HTML; scripts in PDFs never run here.
+  const loadingTask = getDocument({ data, disableFontFace: true, verbosity: 0 });
+  const pdf = await loadingTask.promise;
+  try {
+    const [first, last] = parsePageRange(pages, pdf.numPages);
+    const out: string[] = [];
+    let length = 0;
+    let emptyPages = 0;
+    for (let n = first; n <= last; n++) {
+      const page = await pdf.getPage(n);
+      const content = await page.getTextContent();
+      const text = content.items
+        .map((item) => ("str" in item ? item.str + (item.hasEOL ? "\n" : "") : ""))
+        .join("")
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (!text) emptyPages++;
+      const block = `--- page ${n} ---\n${text || "(no text on this page)"}`;
+      if (length + block.length > READ_LIMIT_CHARS && out.length > 0) {
+        out.push(`[Stopped at page ${n - 1} of ${pdf.numPages} to keep the reply short. Call read_file with pages "${n}-${last}" for the rest.]`);
+        break;
+      }
+      out.push(block);
+      length += block.length;
+    }
+    const header = `PDF, ${pdf.numPages} pages. Showing pages ${first}-${last}.`;
+    const scanned = emptyPages === last - first + 1
+      ? "\n\nNo text found: this PDF is probably scanned images, so its text can't be extracted."
+      : "";
+    return `${header}${scanned}\n\n${out.join("\n\n")}`;
+  } finally {
+    await loadingTask.destroy();
+  }
+}
+
+server.tool(
+  "read_file",
+  "Reads a course file and returns its text: PDFs page by page (lecture slides, readings, cases), plus plain-text files like .txt, .csv, .ipynb. The file is also saved to the user's computer. Images and diagrams are not included.",
+  {
+    fileId: idParam.describe("File ID from list_modules, get_page or list_files"),
+    courseId: idParam.optional().describe("Course ID, used to name the folder the file is saved in"),
+    pages: z.string().optional().describe("PDF page range, e.g. \"5\" or \"5-12\" or \"5-\". Omit to read the whole file."),
+  },
+  async ({ fileId, courseId, pages }) => {
+    try {
+      // Check the type first so unreadable files (datasets, zips) aren't downloaded for nothing.
+      const meta = await canvasApiRequest<CanvasFile>(`/files/${fileId}`);
+      const ext = path.extname(meta.display_name || meta.filename || "").toLowerCase();
+      const type = meta["content-type"] || "";
+      const isPdf = type === "application/pdf" || ext === ".pdf";
+      const isText = type.startsWith("text/") || TEXT_EXTENSIONS.has(ext);
+      if (!isPdf && !isText) {
+        return {
+          content: [{
+            type: "text",
+            text: `"${meta.display_name}" is a ${type || ext || "file of unknown type"}, which can't be read as text. Only PDFs and plain-text files can. Use download_file to save it for the user.`,
+          }],
+        };
+      }
+
+      const { file, target } = await saveCanvasFile(fileId, courseId);
+      const heading = `# ${file.display_name}\nSaved at ${target}\n\n`;
+
+      if (isPdf) {
+        return { content: [{ type: "text", text: heading + (await readPdfText(target, pages)) }] };
+      }
+
+      let text = readFileSync(target, "utf8");
+      if (text.length > READ_LIMIT_CHARS) {
+        text = `${text.slice(0, READ_LIMIT_CHARS)}\n\n[Cut off after ${READ_LIMIT_CHARS} characters of ${text.length}.]`;
+      }
+      return { content: [{ type: "text", text: heading + text }] };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Failed to read file: ${(error as Error).message}` }],
         isError: true,
       };
     }

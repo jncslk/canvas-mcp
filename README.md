@@ -34,6 +34,7 @@ It allows you to retrieve, search, and summarize course and assignment informati
    - `list_pages` / `get_page`: read course pages as text, including the files they link to
    - `list_files`: the Files tab plus every file in modules or linked on pages, so it also works when a course hides its Files tab
    - `download_file`: saves a file to `~/Downloads/Canvas/<course name>/` (override with `CANVAS_DOWNLOAD_DIR`)
+   - `read_file`: returns a file's text, PDFs page by page (optional page range like `"5-12"`) and plain-text files; also saves it. Text only: images and diagrams are not included
 
 ### Resources
 

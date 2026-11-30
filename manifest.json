@@ -52,6 +52,10 @@
     {
       "name": "download_file",
       "description": "Save a course file to ~/Downloads/Canvas/<course>"
+    },
+    {
+      "name": "read_file",
+      "description": "Read a course PDF or text file, page by page"
     }
   ],
   "user_config": {
